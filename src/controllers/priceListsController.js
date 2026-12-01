@@ -1,4 +1,5 @@
 const { db } = require('../models/db')
+const { hojeLocal } = require('../utils/localDate')
 
 // `valid_from`/`valid_to` sao colunas DATE, e o driver do Postgres as entrega
 // como objeto Date, nao como string. Comparar Date com 'YYYY-MM-DD' direto
@@ -20,7 +21,7 @@ function ymd (v) {
 }
 
 function classify (row) {
-  const today = new Date().toISOString().slice(0, 10)
+  const today = hojeLocal()
   const de  = ymd(row.valid_from)
   const ate = ymd(row.valid_to)
   if (de && de > today) return 'FUTURO'
@@ -51,7 +52,7 @@ async function list (req, res) {
     }
 
     const rows = await query
-    const today = new Date().toISOString().slice(0, 10)
+    const today = hojeLocal()
 
     let data = rows.map(r => ({ ...r, status: classify(r) }))
 

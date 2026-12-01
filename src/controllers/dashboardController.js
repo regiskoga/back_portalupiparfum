@@ -1,5 +1,6 @@
 const { db } = require('../models/db')
 const { tickAutoFinishMaceration } = require('../services/macerationService')
+const { hojeLocal, diaDe, diffDias } = require('../utils/localDate')
 
 // ─── DASHBOARD OVERVIEW ───────────────────────────────────────────────────────
 async function getOverview(req, res) {
@@ -312,9 +313,12 @@ async function getProductionDashboard(req, res) {
       top_formulas: topFormulas,
       supply_consumption: supplyConsumption,
       ready_for_bottling: readyBatches,
+      // Dias de calendário: `maceration_end` é coluna `date`, e subtrair o
+      // instante `new Date()` dela errava um dia depois das 21h de Brasília
+      // (o container roda em UTC).
       in_maceration: macerationBatches.map(b => ({
         ...b,
-        days_remaining: Math.ceil((new Date(b.maceration_end) - new Date()) / (1000 * 60 * 60 * 24))
+        days_remaining: diffDias(hojeLocal(), diaDe(b.maceration_end))
       }))
     })
   } catch (error) {
@@ -455,8 +459,8 @@ async function getAlerts(req, res) {
       .orderBy('b.maceration_end', 'asc')
 
     upcomingBatches.forEach(batch => {
-      const daysRemaining = Math.ceil((new Date(batch.maceration_end) - new Date()) / (1000 * 60 * 60 * 24))
-      
+      const daysRemaining = diffDias(hojeLocal(), diaDe(batch.maceration_end))
+
       alerts.push({
         type: 'maceration_ending',
         severity: 'info',
@@ -775,7 +779,7 @@ async function getNotifications (req, res) {
         summary: `nos próximos ${macDays} dias`,
         route: 'acompanhamento-maceracao',
         items: macerando.slice(0, SAMPLE).map(b => {
-          const dias = Math.ceil((new Date(b.maceration_end) - Date.now()) / 86400000)
+          const dias = diffDias(hojeLocal(), diaDe(b.maceration_end))
           return {
             label: `${b.project_name || b.batch_code}${b.reduced_lot_number ? ` [Lote ${b.reduced_lot_number}]` : ''}`,
             detail: dias <= 0 ? 'hoje' : `em ${dias} dia${dias > 1 ? 's' : ''}`,
@@ -803,7 +807,8 @@ async function getNotifications (req, res) {
         summary: `compradas há mais de ${idleDays} dias e nunca usadas`,
         route: 'essencias-estoque',
         items: idle.slice(0, SAMPLE).map(e => {
-          const dias = Math.floor((Date.now() - new Date(e.purchase_date)) / 86400000)
+          // `purchase_date` é coluna `date`: conta em dias, não em instantes.
+          const dias = diffDias(diaDe(e.purchase_date), hojeLocal())
           return {
             label: essenceLabel(e.name),
             detail: `${parseFloat(e.quantity_available)} ${e.unit} · há ${dias} dias`,

@@ -1,4 +1,5 @@
 const { db } = require('../models/db')
+const { hojeLocal } = require('../utils/localDate')
 
 function classifyPurchase (row) {
   if (row.ideal_unit_price == null || Number(row.ideal_unit_price) === 0) return 'SEM_REFERENCIA'
@@ -120,7 +121,7 @@ async function create (req, res) {
       batch,
       notes,
       ideal_unit_price: ideal_unit_price != null && ideal_unit_price !== '' ? Number(ideal_unit_price) : null,
-      purchase_date: purchase_date || new Date().toISOString().slice(0, 10),
+      purchase_date: purchase_date || hojeLocal(),
       receipt_status: req.body.receipt_status || 'Recebido',
       bottle_type: req.body.bottle_type || '',
       quantity_available: Number(quantity_purchased),

@@ -7,6 +7,7 @@ const { db } = require('../models/db')
 const orderDecisionEngine = require('../services/orderDecisionEngine')
 const activityLogger = require('../services/activityLogger')
 const events = require('../services/events')
+const { mesLocal } = require('../utils/localDate')
 
 // ─── VERIFICAÇÃO DE BRINDE DUPLICADO (PROMPT #3) ──────────────────────────────
 async function checkGiftDuplication(customer_id, gift_name) {
@@ -131,7 +132,7 @@ async function syncOrderCommission (order, coupon, subtotal, couponDiscount, con
   // pedido (decisão de 13/11/2026). Uma vez gravada, nunca se move: editar item
   // em dezembro não pode empurrar para dezembro a comissão de um pedido
   // confirmado em novembro, senão o fechamento do mês passado muda sozinho.
-  const competence = existente?.competence || new Date().toISOString().slice(0, 7) // YYYY-MM
+  const competence = existente?.competence || mesLocal() // YYYY-MM
 
   // Pedido já cancelado/perdido mantém a linha ESTORNADA. Sem isto, qualquer
   // recálculo (edição de item em pedido antigo, troca de cupom) ressuscitaria a

@@ -11,6 +11,7 @@
  */
 
 const { db } = require('../models/db')
+const { hojeLocal, diaDe, diffDias } = require('../utils/localDate')
 
 class OrderDecisionEngine {
   /**
@@ -193,10 +194,10 @@ class OrderDecisionEngine {
       return { inMaceration: false }
     }
 
-    // Calcular dias restantes
-    const now = new Date()
-    const macerationEnd = new Date(batch.maceration_end)
-    const daysRemaining = Math.ceil((macerationEnd - now) / (1000 * 60 * 60 * 24))
+    // Dias restantes em dias de calendário: `maceration_end` é coluna `date`, e
+    // este número vira prazo de pré-venda para o cliente — errar um dia por
+    // causa do fuso do container (UTC) é prometer errado.
+    const daysRemaining = diffDias(hojeLocal(), diaDe(batch.maceration_end))
 
     return {
       inMaceration: true,

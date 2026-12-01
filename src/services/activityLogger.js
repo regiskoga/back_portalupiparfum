@@ -1,4 +1,5 @@
 const { db } = require('../models/db')
+const { diffDias } = require('../utils/localDate')
 
 /**
  * Serviço centralizado de logging de atividades
@@ -126,15 +127,21 @@ class ActivityLogger {
   /**
    * Registra início de maceração
    */
-  static async logMacerationStart(batchId, batchCode, macerationEnd, operator = 'system') {
+  // `macerationStart`/`macerationEnd` chegam como 'YYYY-MM-DD' (são colunas
+  // `date`). O log registra os MESMOS dias gravados no lote — antes gravava
+  // `new Date()`, um instante em UTC que divergia do início real depois das 21h.
+  // Os dias vêm do parâmetro `maceration_days`, então não se escreve "10" aqui.
+  static async logMacerationStart(batchId, batchCode, macerationStart, macerationEnd, operator = 'system') {
+    const dias = diffDias(macerationStart, macerationEnd)
+    const prazo = dias != null ? `${dias} dias até ${macerationEnd}` : `até ${macerationEnd}`
     await this.log(
       'batch_maceration_started',
       'batch',
       batchId,
       {
         entityName: batchCode,
-        changes: { maceration_start: new Date(), maceration_end: macerationEnd },
-        description: `Maceração iniciada: ${batchCode} (10 dias até ${macerationEnd})`,
+        changes: { maceration_start: macerationStart, maceration_end: macerationEnd },
+        description: `Maceração iniciada: ${batchCode} (${prazo})`,
         operator
       }
     )

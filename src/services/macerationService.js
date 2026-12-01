@@ -1,4 +1,5 @@
 const { db } = require('../models/db')
+const { hojeLocal } = require('../utils/localDate')
 
 // Converte um valor de data do banco (string 'YYYY-MM-DD' ou objeto Date vindo do pg)
 // em um Date no fuso local na meia-noite do dia armazenado. Evita o bug em UTC-X
@@ -26,7 +27,7 @@ function dayDiff (later, earlier) {
 // já passou. Idempotente — só atua em status='Em maceração'. Preserva 'Finalizado'.
 // Chamado em endpoints de leitura para manter o status coerente sem cron job.
 async function tickAutoFinishMaceration () {
-  const today = new Date().toISOString().slice(0, 10)
+  const today = hojeLocal()
   const finished = await db('batches')
     .where('status', 'Em maceração')
     .where('maceration_end', '<=', today)

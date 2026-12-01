@@ -27,6 +27,7 @@
 // uma vírgula trocada seria vender perfume de graça.
 
 const { db } = require('../models/db')
+const { hojeLocal } = require('../utils/localDate')
 
 const PARAM_KEY = 'precos_site'
 
@@ -113,7 +114,7 @@ function invalidarCacheDePrecos () {
 // Ler `price` no site cortaria o preço da loja em ~R$ 18,50 por variação.
 async function montarPrecosDoSite (productIds) {
   const tabela = await precosDoBanco()
-  const hoje = new Date().toISOString().slice(0, 10)
+  const hoje = hojeLocal()
 
   // Volumes que a tabela base cobre. Chave de objeto é string: normaliza para
   // número uma vez aqui, para não comparar '15' com 15 mais na frente.

@@ -1,6 +1,7 @@
 const { db } = require('../models/db')
 const ActivityLogger = require('../services/activityLogger')
 const { tickAutoFinishMaceration, parseLocalDate, todayLocal, dayDiff } = require('../services/macerationService')
+const { hojeLocal, diaDe, diffDias, somaDias } = require('../utils/localDate')
 
 async function getParam (key, defaultValue) {
   const row = await db('parameters').where('key', key).first()
@@ -38,7 +39,7 @@ function generateBatchCode (product_id, formula_id, lab_number, production_date,
   const paddedProject = String(product_id || 0).padStart(5, '0')
   const paddedFormula = String(formula_id || 0).padStart(5, '0')
   const paddedLab     = String(lab_number || 0).padStart(4, '0')
-  const datePart = (production_date || new Date().toISOString().slice(0, 10)).replace(/-/g, '')
+  const datePart = (production_date || hojeLocal()).replace(/-/g, '')
   return `L_${paddedProject}_${paddedFormula}_${paddedLab}_${datePart}_${N}`
 }
 
@@ -326,11 +327,14 @@ async function create(req, res) {
       reduced_lot_number
     )
 
-    // Datas de maceração
+    // Datas de maceração, em dias de calendário: as colunas são `date`, e
+    // `new Date('2026-11-28')` virava meia-noite UTC — somar milissegundos nisso
+    // e deixar o Postgres converter pelo fuso da sessão é o caminho para a data
+    // de liberação sair um dia torta.
     const macerationDays = parseInt(await getParam('maceration_days', 10))
-    const macerationStart = start_maceration ? new Date(production_date) : null
+    const macerationStart = start_maceration ? diaDe(production_date) : null
     const macerationEnd = start_maceration
-      ? new Date(new Date(production_date).getTime() + macerationDays * 24 * 60 * 60 * 1000)
+      ? somaDias(macerationStart, macerationDays)
       : null
 
     const result = await db.transaction(async (trx) => {
@@ -446,15 +450,16 @@ async function update(req, res) {
       }
     }
 
-    // Se mudando status para "Pronto para envase", verificar maceração
+    // Se mudando status para "Pronto para envase", verificar maceração.
+    // Conta em DIAS de calendário: `maceration_end` é coluna `date`, e comparar
+    // um dia com o instante `new Date()` liberava o lote ~3h antes depois das
+    // 21h de Brasília (o container roda em UTC).
     if (updateData.status === 'Pronto para envase' && batch.maceration_end) {
-      const today = new Date()
-      const endDate = new Date(batch.maceration_end)
-      
-      if (today < endDate) {
-        const daysRemaining = Math.ceil((endDate - today) / (1000 * 60 * 60 * 24))
-        return res.status(400).json({ 
-          error: `Batch still in maceration. ${daysRemaining} days remaining.` 
+      const faltam = diffDias(hojeLocal(), diaDe(batch.maceration_end))
+
+      if (faltam > 0) {
+        return res.status(400).json({
+          error: `Batch still in maceration. ${faltam} days remaining.`
         })
       }
     }
@@ -573,8 +578,12 @@ async function startMaceration(req, res) {
     }
     
     const macerationDays = parseInt(await getParam('maceration_days', 10))
-    const macerationStart = new Date()
-    const macerationEnd = new Date(macerationStart.getTime() + (macerationDays * 24 * 60 * 60 * 1000))
+    // `maceration_start`/`maceration_end` são colunas `date`: gravar o INSTANTE
+    // `new Date()` fazia o Postgres converter pelo fuso da sessão (UTC), então
+    // iniciar maceração depois das 21h de Brasília datava o início — e a data de
+    // liberação — um dia à frente.
+    const macerationStart = hojeLocal()
+    const macerationEnd = somaDias(macerationStart, macerationDays)
     
     const [updated] = await db('batches')
       .where('id', parseInt(req.params.id))
@@ -591,7 +600,7 @@ async function startMaceration(req, res) {
     // A linha do tempo da maceração já vive em batches.maceration_start/maceration_end.
 
     // Log da maceração (activity_logs)
-    await ActivityLogger.logMacerationStart(batch.id, batch.batch_code, macerationEnd)
+    await ActivityLogger.logMacerationStart(batch.id, batch.batch_code, macerationStart, macerationEnd)
     
     res.json(updated)
   } catch (error) {
@@ -670,7 +679,7 @@ async function mergeBatches (req, res) {
     }, 0)
 
     const costPerMl = totalMl > 0 ? totalCost / totalMl : 0
-    const today = new Date().toISOString().slice(0, 10)
+    const today = hojeLocal()
     // Herdar product_id do primeiro lote (todos devem ser do mesmo produto)
     const mergedProductId = batches[0].product_id || null
     const reduced_lot_number = await getNextReducedLotNumber(mergedProductId)
@@ -993,25 +1002,32 @@ async function canBeBottled(req, res) {
     
     // Verificar se está em maceração
     if (batch.status === 'Em maceração' && batch.maceration_end) {
-      const today = new Date()
-      const endDate = new Date(batch.maceration_end)
-      
-      if (today < endDate) {
-        const daysRemaining = Math.ceil((endDate - today) / (1000 * 60 * 60 * 24))
-        const hoursRemaining = Math.ceil((endDate - today) / (1000 * 60 * 60))
-        
+      // Tudo em dias de calendário — ver comentário na guarda do update.
+      const hoje = hojeLocal()
+      const fim = diaDe(batch.maceration_end)
+      const faltam = diffDias(hoje, fim)
+
+      if (faltam > 0) {
+        const inicio = diaDe(batch.maceration_start)
+        const totalDias = inicio ? diffDias(inicio, fim) : null
+        const decorridos = inicio ? diffDias(inicio, hoje) : null
+
         result.can_bottle = false
         result.reason = 'maceration_not_complete'
         result.maceration_info = {
           status: 'in_progress',
           start_date: batch.maceration_start,
           end_date: batch.maceration_end,
-          days_remaining: daysRemaining,
-          hours_remaining: hoursRemaining,
-          progress_percentage: Math.min(100, Math.max(0, ((new Date() - new Date(batch.maceration_start)) / (new Date(batch.maceration_end) - new Date(batch.maceration_start))) * 100)),
-          message: `Lote ainda em maceração. Faltam ${daysRemaining} dia(s) para liberação.`
+          days_remaining: faltam,
+          // `maceration_end` é dia, não hora: as "horas restantes" são os dias
+          // que faltam, não uma precisão que o dado não tem.
+          hours_remaining: faltam * 24,
+          progress_percentage: totalDias > 0
+            ? Math.min(100, Math.max(0, Math.round((decorridos / totalDias) * 100)))
+            : 0,
+          message: `Lote ainda em maceração. Faltam ${faltam} dia(s) para liberação.`
         }
-        
+
         return res.json(result)
       } else {
         // Maceração completa, mas status não atualizado

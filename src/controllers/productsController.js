@@ -1,6 +1,7 @@
 const { db } = require('../models/db')
 const ActivityLogger = require('../services/activityLogger')
 const fragranceService = require('../services/fragranceService')
+const { hojeLocal } = require('../utils/localDate')
 
 // ─── CÓDIGO DO PROJETO (SKU) ──────────────────────────────────────────────────
 // Formato "PFM - 00001" (prefixo + 5 dígitos). A tela de Projetos
@@ -211,7 +212,7 @@ async function create(req, res) {
     try {
       const packagingTypes = await db('packaging_types').where('active', true).orderBy('volume_ml', 'asc')
       if (packagingTypes.length > 0) {
-        const today = new Date().toISOString().slice(0, 10)
+        const today = hojeLocal()
         await db('price_lists').insert(packagingTypes.map(pt => ({
           product_id:        product.id,
           packaging_type_id: pt.id,

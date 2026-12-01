@@ -1,5 +1,6 @@
 const { db } = require('../models/db')
 const ActivityLogger = require('../services/activityLogger')
+const { hojeLocal, diaDe, diffDias } = require('../utils/localDate')
 
 async function getParam (key, defaultValue) {
   const row = await db('parameters').where('key', key).first()
@@ -62,14 +63,30 @@ async function attachProducts (bottlings) {
 }
 
 // ─── GENERATE BOTTLING CODE ───────────────────────────────────────────────────
-async function generateBottlingCode () {
-  const today = new Date()
-  const yy = String(today.getFullYear()).slice(2)
-  const mm = String(today.getMonth() + 1).padStart(2, '0')
-  const dd = String(today.getDate()).padStart(2, '0')
-  const prefix = `ENV${yy}${mm}${dd}`
-  const { cnt } = await db('bottlings').where('bottling_code', 'like', `${prefix}%`).count('* as cnt').first()
-  return `${prefix}-${String(parseInt(cnt) + 1).padStart(3, '0')}`
+// Formato: ENVyymmdd-NNN. O dia vem do `bottling_date` do envase, NÃO do relógio
+// do servidor: o container roda em UTC, então depois das 21h de Brasília o código
+// saía com o dia seguinte enquanto bottling_date vinha certo do navegador — e o
+// filtro por dia (de onde saem as etiquetas) não casava mais com o código.
+//
+// O sufixo é MAX+1, não COUNT+1 (como em getNextReducedLotNumber). COUNT ignora
+// buracos: excluir um envase do dia fazia o contador ANDAR PARA TRÁS e o próximo
+// código colidir com um já existente — unique violation em TODOS os envases
+// daquele dia até a virada do dia. Foi o erro de 28/11/2026.
+async function generateBottlingCode (bottlingDate) {
+  const base = String(bottlingDate || '').slice(0, 10)
+  const dia = /^\d{4}-\d{2}-\d{2}$/.test(base) ? base : hojeLocal()
+  const prefix = `ENV${dia.slice(2, 4)}${dia.slice(5, 7)}${dia.slice(8, 10)}`
+
+  // Regex ancorada: o `like` também casa código informado à mão e código vindo
+  // da importação, que não seguem o formato e envenenariam o parse do sufixo.
+  const rows = await db('bottlings').where('bottling_code', 'like', `${prefix}-%`).select('bottling_code')
+  const re = new RegExp(`^${prefix}-(\\d+)$`)
+  let maior = 0
+  for (const r of rows) {
+    const m = re.exec(String(r.bottling_code || ''))
+    if (m) maior = Math.max(maior, parseInt(m[1], 10))
+  }
+  return `${prefix}-${String(maior + 1).padStart(3, '0')}`
 }
 
 // ─── LIST BOTTLINGS ───────────────────────────────────────────────────────────
@@ -234,7 +251,9 @@ async function create(req, res) {
     } = req.body
     const bottlingType = type === 'brinde' ? 'brinde' : 'normal'
 
-    const bottling_code = providedCode && providedCode.trim() ? providedCode.trim() : await generateBottlingCode()
+    // `let`: se dois envases simultâneos tirarem o mesmo número, o retry logo
+    // abaixo regera o código e repete a transação (ver `executarEnvase`).
+    let bottling_code = providedCode && providedCode.trim() ? providedCode.trim() : await generateBottlingCode(bottling_date)
     const chorinhoPct = parseFloat(await getParam('chorinho_tolerance_pct', 5)) / 100
 
     // Validar se há lotes suficientes
@@ -247,7 +266,7 @@ async function create(req, res) {
       })
     }
 
-    const result = await db.transaction(async (trx) => {
+    const executarEnvase = () => db.transaction(async (trx) => {
       // Verificar disponibilidade dos lotes
       for (const batchData of batches) {
         const batch = await trx('batches').where('id', parseInt(batchData.batch_id)).first()
@@ -446,7 +465,24 @@ async function create(req, res) {
       
       return bottling
     })
-    
+
+    // Colisão de código é a única falha que vale repetir, e a repetição é da
+    // TRANSAÇÃO inteira: o Postgres aborta a transação no primeiro erro, então
+    // regerar o código dentro dela não salvaria nada. Código informado à mão não
+    // é regerado — nesse caso o conflito é informação para o usuário.
+    let result
+    for (let tentativa = 1; ; tentativa++) {
+      try {
+        result = await executarEnvase()
+        break
+      } catch (error) {
+        const colisaoDeCodigo = error.code === '23505' &&
+          /bottling_code/.test(String(error.constraint || '') + String(error.detail || ''))
+        if (!colisaoDeCodigo || providedCode || tentativa >= 5) throw error
+        bottling_code = await generateBottlingCode(bottling_date)
+      }
+    }
+
     res.status(201).json(result)
   } catch (error) {
     res.status(400).json({ error: error.message })
@@ -683,27 +719,28 @@ async function getBatchesInMaceration(req, res) {
       .where('b.active', true)
       .orderBy('b.maceration_end', 'asc') // Ordenar por data de liberação
     
-    // Calcular progresso para cada lote
-    const today = new Date()
-    today.setHours(0, 0, 0, 0)
-    
+    // Progresso em DIAS de calendário. O `setHours(0,0,0,0)` que estava aqui
+    // zerava no fuso do PROCESSO, que é UTC no container: depois das 21h de
+    // Brasília "hoje" já era o dia seguinte e a barra andava um dia na frente.
+    const today = hojeLocal()
+
     const batchesWithProgress = batches.map(batch => {
-      const startDate = new Date(batch.maceration_start)
-      startDate.setHours(0, 0, 0, 0)
-      
-      const endDate = new Date(batch.maceration_end)
-      endDate.setHours(0, 0, 0, 0)
-      
-      const totalDays = Math.ceil((endDate - startDate) / (1000 * 60 * 60 * 24))
-      const daysElapsed = Math.ceil((today - startDate) / (1000 * 60 * 60 * 24))
-      const daysRemaining = Math.ceil((endDate - today) / (1000 * 60 * 60 * 24))
-      
+      const startDate = diaDe(batch.maceration_start)
+      const endDate = diaDe(batch.maceration_end)
+
+      const totalDays = diffDias(startDate, endDate)
+      const daysElapsed = diffDias(startDate, today)
+      const daysRemaining = diffDias(today, endDate)
+
       // Garantir que não fique negativo
-      const safeDaysElapsed = Math.max(0, Math.min(daysElapsed, totalDays))
-      const safeDaysRemaining = Math.max(0, daysRemaining)
-      
+      const safeDaysElapsed = Math.max(0, Math.min(daysElapsed || 0, totalDays || 0))
+      const safeDaysRemaining = Math.max(0, daysRemaining || 0)
+
       const progressPercentage = totalDays > 0 ? Math.round((safeDaysElapsed / totalDays) * 100) : 0
-      const isReady = today >= endDate
+      // Sem data de fim não há como afirmar que terminou: lote fica em andamento
+      // (era o comportamento anterior, onde a comparação com data inválida dava
+      // false). `daysRemaining === null` só acontece se a coluna estiver vazia.
+      const isReady = daysRemaining !== null && daysRemaining <= 0
       
       return {
         ...batch,
@@ -1162,5 +1199,7 @@ module.exports = {
   readyByVolume,
   getCandidateBatches,
   linkBatch,
-  unlinkBatch
+  unlinkBatch,
+  // Exposto só para teste do gerador de código (prefixo pela data + MAX+1).
+  __test_generateBottlingCode: generateBottlingCode
 }

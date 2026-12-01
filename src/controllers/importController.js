@@ -1,5 +1,6 @@
 const xlsx = require('xlsx')
 const { db } = require('../models/db')
+const { hojeLocal } = require('../utils/localDate')
 
 // ══════════════════════════════════════════════════════════════════════════════
 // IMPORTAÇÃO DE DADOS — Template alinhado às TELAS do sistema
@@ -565,7 +566,7 @@ async function processSupply (trx, rows, dryRun, opts) {
     if (dryRun) { ok++; continue }
 
     const supplier = await ensureSupplier(trx, fornNome)
-    const dataCompra = parseExcelDate(getCol(r, 'Data da Compra')) || new Date().toISOString().slice(0, 10)
+    const dataCompra = parseExcelDate(getCol(r, 'Data da Compra')) || hojeLocal()
     const qtdAvail = saldo != null ? saldo : qtdComprada
     const unit = opts.unit || normalizeUnit(getCol(r, 'Unidade'))
 
@@ -695,7 +696,7 @@ async function processLotes (trx, rows, dryRun) {
     }
     let dataProd = parseExcelDate(getCol(r, 'Data de Produção', 'Data de Producao'))
     if (!dataProd) {
-      dataProd = new Date().toISOString().slice(0, 10)
+      dataProd = hojeLocal()
       errors.push({ row: r._row, msg: `Data de Produção em branco — usando hoje (${dataProd}), edite depois se quiser` })
     }
     let volTotal = toNumber(getCol(r, 'Volume Total (ml)'))
@@ -841,7 +842,7 @@ async function processEnvases (trx, rows, dryRun) {
     }
     let dataEnv = parseExcelDate(getCol(r, 'Data do Envase'))
     if (!dataEnv) {
-      dataEnv = new Date().toISOString().slice(0, 10)
+      dataEnv = hojeLocal()
       errors.push({ row: r._row, msg: `Data do Envase em branco — usando hoje (${dataEnv})` })
     }
     let volume = toNumber(getCol(r, 'Volume (ml)'))
@@ -1137,7 +1138,7 @@ async function processPrecos (trx, rows, dryRun) {
         volume_ml:         volume,
         price:             preco,
         site_price:        sitePrice === undefined ? null : sitePrice,
-        valid_from:        validFrom || new Date().toISOString().slice(0, 10),
+        valid_from:        validFrom || hojeLocal(),
         valid_to:          validTo === undefined ? null : validTo,
         notes:             notes === undefined ? '' : notes
       })
@@ -1493,7 +1494,7 @@ async function exportRowsPrecos (query) {
   // Mesmo cálculo de status da tela (priceListsController.classify). Repetido em
   // vez de importado porque aquele controller não o exporta, e são três linhas.
   if (query.status) {
-    const hoje = new Date().toISOString().slice(0, 10)
+    const hoje = hojeLocal()
     rows = rows.filter(r => {
       const de  = ymd(r.valid_from)
       const ate = ymd(r.valid_to)
@@ -1550,7 +1551,7 @@ async function exportSheet (req, res) {
     }
     const objetos = await SHEET_EXPORTERS[sheet](req.query)
     const buf = buildExportBuffer(sheet, objetos)
-    const stamp = new Date().toISOString().slice(0, 10)
+    const stamp = hojeLocal()
     const nome = `${sheet.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '_').toLowerCase()}_atual_${stamp}.xlsx`
     res.set({
       'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
