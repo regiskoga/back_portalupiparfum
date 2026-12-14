@@ -38,9 +38,29 @@ const wantsLegacy = q => String(q.include_legacy ?? 'true') !== 'false'
 //   'inspiracao' → nome da essência casa com a inspiração do projeto (estimativa)
 // A origem viaja junto com o número para a tela poder marcar o que é estimativa.
 async function buildEssenceIndex () {
-  const essencias = await db('supplies')
-    .where('type', 'Essence')
-    .select('id', 'name', 'quantity_available')
+  const essencias = await db('supplies as s')
+    .leftJoin('suppliers as sup', 'sup.id', 's.supplier_id')
+    .where('s.type', 'Essence')
+    .select('s.id', 's.name', 's.quantity_available', 's.supplier_id', 'sup.name as supplier_name')
+  const essenciaPorId = new Map(essencias.map(e => [e.id, e]))
+
+  // Saldo das compras casadas, quebrado por laboratório (fornecedor da compra).
+  // Pedido do Rafael (12/09): "quantas essências tem (em ml) e de quais
+  // laboratórios". Mesmas compras que somam o essence_ml — a soma das linhas
+  // bate com o total.
+  const porLaboratorio = rows => {
+    const m = new Map()
+    for (const e of rows) {
+      const k = e.supplier_id || 0
+      const cur = m.get(k) || { supplier_id: e.supplier_id || null, lab: e.supplier_name || 'Fornecedor não informado', ml: 0, compras: 0 }
+      cur.ml += parseFloat(e.quantity_available || 0)
+      cur.compras += 1
+      m.set(k, cur)
+    }
+    return [...m.values()]
+      .map(r => ({ ...r, ml: Math.round(r.ml * 100) / 100 }))
+      .sort((a, b) => b.ml - a.ml || a.lab.localeCompare(b.lab, 'pt-BR'))
+  }
 
   const porMarcaNome = new Map()
   const porNome      = new Map()
@@ -154,6 +174,7 @@ async function buildEssenceIndex () {
           essence_source:   'vinculo',
           essence_count:    achadas.length,
           batches_possible: lotesPossiveis(ml),
+          essence_by_lab:   porLaboratorio(achadas),
         }
       }
     }
@@ -167,6 +188,7 @@ async function buildEssenceIndex () {
         essence_source:   'lote',
         essence_count:    ids.length,
         batches_possible: lotesPossiveis(ml),
+        essence_by_lab:   porLaboratorio(ids.map(id => essenciaPorId.get(id)).filter(Boolean)),
       }
     }
     const chave = `${norm(product.inspiration_brand)}|${norm(product.inspiration_name)}`
@@ -179,9 +201,10 @@ async function buildEssenceIndex () {
         essence_source:   'inspiracao',
         essence_count:    lista.length,
         batches_possible: lotesPossiveis(ml),
+        essence_by_lab:   porLaboratorio(lista),
       }
     }
-    return { ...base, essence_ml: null, essence_source: null, essence_count: 0, batches_possible: null }
+    return { ...base, essence_ml: null, essence_source: null, essence_count: 0, batches_possible: null, essence_by_lab: [] }
   }
 }
 
@@ -216,18 +239,63 @@ async function readyUnitsBySku () {
 // O ranking de vendidos continua só com lote vivo (é "o que dá para vender");
 // já o Estoque rápido precisa dos esgotados para mostrar o projeto zerado em vez
 // de sumir com ele da lista.
-async function buildBatchIndex ({ includeEmpty = false } = {}) {
-  let q = db('batches')
-    .whereNotNull('product_id')
-    .orderBy('reduced_lot_number', 'asc')
-    .select('id', 'product_id', 'batch_code', 'reduced_lot_number', 'remaining_ml',
-            'quantity_ml', 'status', 'production_date', 'maceration_end', 'cost_per_ml')
+// Laboratório de cada lote, para a linha expandida do Estoque rápido.
+//   1. 'essencia': fornecedor(es) das essências gravadas no lote — a fonte certa;
+//   2. 'codigo':   segmento LLLL do código novo (L_PPPPP_FFFFF_LLLL_AAAAMMDD_N),
+//                  que é o nº do NOME do laboratório ("Laboratório 4" → 0004);
+//   3. nada: os lotes da importação ("LOTE-000NN") nasceram sem essência e sem
+//      lab no código — não há de onde tirar, e NÃO se deduz pelo vínculo
+//      essência×projeto, que de propósito não carrega laboratório.
+async function buildLotLabIndex () {
+  const [linhas, fornecedores] = await Promise.all([
+    db('batch_essences as be')
+      .join('supplies as s', 's.id', 'be.supply_id')
+      .leftJoin('suppliers as sup', 'sup.id', 's.supplier_id')
+      .select('be.batch_id', 'sup.name as supplier_name')
+      .orderBy('be.id', 'asc'),
+    db('suppliers').select('id', 'name'),
+  ])
+  const porLote = new Map()
+  for (const r of linhas) {
+    if (!r.supplier_name) continue
+    if (!porLote.has(r.batch_id)) porLote.set(r.batch_id, [])
+    const arr = porLote.get(r.batch_id)
+    if (!arr.includes(r.supplier_name)) arr.push(r.supplier_name)
+  }
+  // nº do laboratório → nome, só para fornecedores com número no nome (é o
+  // que o código grava); número repetido em dois nomes fica sem nome.
+  const porNumero = new Map()
+  for (const f of fornecedores) {
+    const m = String(f.name || '').match(/(\d+)(?!.*\d)/)
+    if (!m) continue
+    const n = parseInt(m[1], 10)
+    porNumero.set(n, porNumero.has(n) ? null : f.name)
+  }
+  return function labDe (lote) {
+    const doLote = porLote.get(lote.id)
+    if (doLote && doLote.length) return { labs: doLote, lab_source: 'essencia' }
+    const m = String(lote.batch_code || '').match(/^L_\d+_\d+_(\d{4})_\d{8}_\d+$/)
+    const n = m ? parseInt(m[1], 10) : 0
+    if (n > 0) return { labs: [porNumero.get(n) || `Laboratório ${n}`], lab_source: 'codigo' }
+    return { labs: [], lab_source: null }
+  }
+}
+
+async function buildBatchIndex ({ includeEmpty = false, withLabs = false } = {}) {
+  let q = db('batches as b')
+    .leftJoin('formulas as f', 'f.id', 'b.formula_id')
+    .whereNotNull('b.product_id')
+    .orderBy('b.reduced_lot_number', 'asc')
+    .select('b.id', 'b.product_id', 'b.batch_code', 'b.reduced_lot_number', 'b.remaining_ml',
+            'b.quantity_ml', 'b.status', 'b.production_date', 'b.maceration_end', 'b.cost_per_ml',
+            'f.name as formula_name')
 
   if (!includeEmpty) {
-    q = q.whereNot('status', 'Finalizado').where('remaining_ml', '>', 0)
+    q = q.whereNot('b.status', 'Finalizado').where('b.remaining_ml', '>', 0)
   }
 
   const lotes = await q
+  const labDe = withLabs ? await buildLotLabIndex() : null
 
   const porProduto = new Map()
   for (const l of lotes) {
@@ -247,6 +315,8 @@ async function buildBatchIndex ({ includeEmpty = false } = {}) {
       remaining_ml: ml, quantity_ml: parseFloat(l.quantity_ml || 0),
       status: l.status, production_date: l.production_date,
       maceration_end: l.maceration_end, cost_per_ml: l.cost_per_ml,
+      formula_name: l.formula_name,
+      ...(labDe ? labDe(l) : {}),
     })
   }
   return porProduto
@@ -485,7 +555,7 @@ exports.topCustomers = async (req, res) => {
 exports.stockOverview = async (req, res) => {
   try {
     const [porProduto, { ready, gifts }, essenceFor] = await Promise.all([
-      buildBatchIndex({ includeEmpty: true }),
+      buildBatchIndex({ includeEmpty: true, withLabs: true }),
       readyUnitsBySku(),
       // Mesmo índice da aba "Mais vendidos" (pedido do cliente, 10/10/2026):
       // consultando o estoque ele já quer saber se há essência para repor.
