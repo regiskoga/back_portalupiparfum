@@ -1,5 +1,6 @@
 const { db } = require('../models/db')
 const { parseEssenceName, essenceKeyFromName } = require('../services/essenceName')
+const { BUSINESS_TZ } = require('../utils/localDate')
 
 // Venda de fato = do Confirmado em diante. Pendente é pré-pedido que ainda pode
 // não virar venda; Cancelado, Abandonado e Perdido não são venda.
@@ -16,9 +17,23 @@ const norm = s => (s == null ? '' : String(s))
   .normalize('NFD').replace(/[̀-ͯ]/g, '')
   .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
 
+// Dia do negócio de uma coluna timestamptz, em SQL. Comparar `created_at` com
+// '2026-12-01' / '2026-12-31 23:59:59' usava o fuso da sessão do Postgres (UTC):
+// pedido das 21h às 23h59 de Brasília caía no dia — e no MÊS — seguinte.
+//
+// Exceção: a importação por planilha gravou só o DIA (meia-noite UTC cravada).
+// Converter isso para Brasília jogaria os pedidos antigos para a véspera, então
+// meia-noite UTC exata é lida como o próprio dia (mesma regra do diaLocalDe do
+// front). `col` é sempre um nome de coluna fixo do código, nunca entrada.
+function diaNegocioSql (col) {
+  return `(CASE WHEN (${col} AT TIME ZONE 'UTC')::time = '00:00:00'
+                THEN (${col} AT TIME ZONE 'UTC')::date
+                ELSE (${col} AT TIME ZONE ?)::date END)`
+}
+
 function periodFilter (query, col, { start, end }) {
-  if (start) query = query.where(col, '>=', start)
-  if (end)   query = query.where(col, '<=', `${end} 23:59:59`)
+  if (start) query = query.whereRaw(`${diaNegocioSql(col)} >= ?::date`, [BUSINESS_TZ, start])
+  if (end)   query = query.whereRaw(`${diaNegocioSql(col)} <= ?::date`, [BUSINESS_TZ, end])
   return query
 }
 
@@ -667,8 +682,8 @@ exports.balancete = async (req, res) => {
     // ── ENTRADAS: vendas do mês ───────────────────────────────────────────────
     let qPedidos = db('orders as o')
       .whereIn('o.status', SOLD_STATUSES)
-      .where('o.created_at', '>=', inicio)
-      .where('o.created_at', '<=', `${fim} 23:59:59`)
+      // Dia de Brasília, não de UTC (ver diaNegocioSql).
+      .whereRaw(`${diaNegocioSql('o.created_at')} BETWEEN ?::date AND ?::date`, [BUSINESS_TZ, inicio, fim])
       .select('o.id', 'o.discount', 'o.coupon_discount', 'o.shipping', 'o.amount_paid', 'o.is_legacy')
     qPedidos = legacyFilter(qPedidos, 'o.is_legacy', incluirLegado)
     const pedidos = await qPedidos
